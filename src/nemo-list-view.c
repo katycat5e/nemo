@@ -55,6 +55,7 @@
 #include <libnemo-private/nemo-dnd.h>
 #include <libnemo-private/nemo-file-dnd.h>
 #include <libnemo-private/nemo-file-utilities.h>
+#include <libnemo-private/nemo-file.h>
 #include <libnemo-private/nemo-ui-utilities.h>
 #include <libnemo-private/nemo-global-preferences.h>
 #include <libnemo-private/nemo-icon-dnd.h>
@@ -2541,8 +2542,7 @@ update_date_fonts (NemoListView *view)
                               "font", date_name,
                               NULL);
             }
-        }
-        else {
+        } else {
             g_object_set (GTK_CELL_RENDERER_TEXT (cell),
                           "font", font_name,
                           NULL);
@@ -2555,6 +2555,123 @@ update_date_fonts (NemoListView *view)
     g_free (font_name);
     g_free (date_family);
     g_free (date_name);
+}
+
+/* Measure the current date format string and set all date columns to that width.
+ * Columns remain in FIXED+resizable mode so the user can still adjust manually. */
+static void
+auto_fit_date_columns (NemoListView *view)
+{
+    g_return_if_fail (NEMO_IS_LIST_VIEW (view));
+
+    gchar *font_name = NULL;
+    GtkSettings *settings = gtk_settings_get_default ();
+    g_object_get (settings, "gtk-font-name", &font_name, NULL);
+
+    gchar *sample = nemo_file_get_sample_date_string ();
+    if (sample == NULL) {
+        g_free (font_name);
+        return;
+    }
+
+    PangoLayout *layout = gtk_widget_create_pango_layout (
+        GTK_WIDGET (view->details->tree_view), sample);
+    g_free (sample);
+
+    PangoFontDescription *desc = pango_font_description_from_string (font_name);
+    g_free (font_name);
+    pango_layout_set_font_description (layout, desc);
+    pango_font_description_free (desc);
+
+    gint text_width, text_height;
+    pango_layout_get_pixel_size (layout, &text_width, &text_height);
+    g_object_unref (layout);
+
+    gint padding = g_settings_get_int (nemo_preferences, NEMO_PREFERENCES_DATE_COLUMN_PADDING);
+    gint col_width = text_width + padding;
+    if (col_width < 30)
+        col_width = 30;
+
+    GList *l;
+    GList *combined = g_list_copy (view->details->cells);
+    combined = g_list_prepend (combined, view->details->file_name_cell);
+
+    for (l = combined; l != NULL; l = l->next) {
+        GtkCellRenderer *cell = GTK_CELL_RENDERER (l->data);
+        const gchar *column_id = g_object_get_data (G_OBJECT (cell), "column-id");
+
+        if (g_str_has_prefix (column_id, "date_")) {
+            GtkTreeViewColumn *col = g_hash_table_lookup (view->details->columns, column_id);
+            if (col != NULL) {
+                gtk_tree_view_column_set_sizing (col, GTK_TREE_VIEW_COLUMN_FIXED);
+                gtk_tree_view_column_set_resizable (col, TRUE);
+                gtk_tree_view_column_set_fixed_width (col, col_width);
+            }
+        }
+    }
+
+    g_list_free (combined);
+}
+
+/* Measure the current width of the first visible date column, compare it to
+ * the Pango text width, and save the difference as the new padding value. */
+static void
+save_date_column_padding (NemoListView *view)
+{
+    g_return_if_fail (NEMO_IS_LIST_VIEW (view));
+
+    /* Measure text width */
+    gchar *font_name = NULL;
+    GtkSettings *settings = gtk_settings_get_default ();
+    g_object_get (settings, "gtk-font-name", &font_name, NULL);
+
+    gchar *sample = nemo_file_get_sample_date_string ();
+    if (sample == NULL) {
+        g_free (font_name);
+        return;
+    }
+
+    PangoLayout *layout = gtk_widget_create_pango_layout (
+        GTK_WIDGET (view->details->tree_view), sample);
+    g_free (sample);
+
+    PangoFontDescription *desc = pango_font_description_from_string (font_name);
+    g_free (font_name);
+    pango_layout_set_font_description (layout, desc);
+    pango_font_description_free (desc);
+
+    gint text_width, text_height;
+    pango_layout_get_pixel_size (layout, &text_width, &text_height);
+    g_object_unref (layout);
+
+    /* Find the first visible date column and read its current width */
+    GList *l;
+    GList *combined = g_list_copy (view->details->cells);
+    combined = g_list_prepend (combined, view->details->file_name_cell);
+
+    for (l = combined; l != NULL; l = l->next) {
+        GtkCellRenderer *cell = GTK_CELL_RENDERER (l->data);
+        const gchar *column_id = g_object_get_data (G_OBJECT (cell), "column-id");
+
+        if (g_str_has_prefix (column_id, "date_")) {
+            GtkTreeViewColumn *col = g_hash_table_lookup (view->details->columns, column_id);
+            if (col != NULL && gtk_tree_view_column_get_visible (col)) {
+                /* Use fixed_width – this is always up-to-date even when the
+                 * Nemo window is behind the preferences dialog. */
+                gint col_width = gtk_tree_view_column_get_fixed_width (col);
+                if (col_width <= 0)
+                    col_width = gtk_tree_view_column_get_width (col);
+                gint padding = col_width - text_width;
+                g_settings_set_int (nemo_preferences,
+                                    NEMO_PREFERENCES_DATE_COLUMN_PADDING, padding);
+                /* Immediately apply the new padding so the effect is visible */
+                auto_fit_date_columns (view);
+                break;
+            }
+        }
+    }
+
+    g_list_free (combined);
 }
 
 static void
@@ -2817,7 +2934,12 @@ create_and_set_up_tree_view (NemoListView *view)
     GtkSettings *gtk_settings = gtk_settings_get_default ();
     g_signal_connect_swapped (gtk_settings, "notify::gtk-font-name", G_CALLBACK (update_date_fonts), view);
     g_signal_connect_swapped (nemo_preferences, "changed::" NEMO_PREFERENCES_DATE_FONT_CHOICE, G_CALLBACK (update_date_fonts), view);
+    g_signal_connect_swapped (nemo_preferences, "changed::" NEMO_PREFERENCES_DATE_FORMAT, G_CALLBACK (update_date_fonts), view);
+    g_signal_connect_swapped (nemo_preferences, "changed::" NEMO_PREFERENCES_DATE_FORMAT_CUSTOM, G_CALLBACK (update_date_fonts), view);
     g_signal_connect_swapped (gnome_interface_preferences, "changed::" NEMO_PREFERENCES_MONO_FONT_NAME, G_CALLBACK (update_date_fonts), view);
+    g_signal_connect_swapped (nemo_preferences, "changed::" NEMO_PREFERENCES_DATE_COLUMN_FIT_TRIGGER, G_CALLBACK (auto_fit_date_columns), view);
+    g_signal_connect_swapped (nemo_preferences, "changed::" NEMO_PREFERENCES_DATE_COLUMN_SAVE_PADDING_TRIGGER, G_CALLBACK (save_date_column_padding), view);
+
 	nemo_column_list_free (nemo_columns);
 
 	default_visible_columns = g_settings_get_strv (nemo_list_view_preferences,
